@@ -232,6 +232,50 @@ test("long delay without waiting").config(coroutineTestScope = true) {
 - `eventually`/`continually`/`until` always use **wall-clock** time, even with `coroutineTestScope`.
 - Use `blockingTest = true` when the code blocks a thread (`Thread.sleep`, JDBC) and you need `timeout` to fire.
 
+### Dispatchers.Main (Android ViewModels)
+
+`beforeSpec`, `beforeTest` and `afterTest` run **outside** `runTest`. For a root test their `coroutineContext` holds
+Kotest's event loop, not a `TestDispatcher`, so `Dispatchers.setMain(coroutineContext[CoroutineDispatcher]!!)` there
+installs the wrong dispatcher and `advanceUntilIdle()` never runs the `Main` coroutines. `beforeInvocation` and
+`afterInvocation` run **inside** `runTest`, so use them for a fresh scheduler per root test:
+
+```kotlin
+import io.kotest.core.test.testCoroutineScheduler
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
+
+class ViewModelTest : FunSpec({
+   coroutineTestScope = true
+
+   beforeInvocation { testCase, _ ->
+      if (testCase.parent == null) {
+         Dispatchers.setMain(StandardTestDispatcher(currentCoroutineContext().testCoroutineScheduler))
+      }
+   }
+   afterInvocation { testCase, _ ->
+      if (testCase.parent == null) Dispatchers.resetMain()
+   }
+
+   test("loads") {
+      val viewModel = MyViewModel()   // create it after setMain, so it binds to the test scheduler
+      viewModel.load()
+      testCoroutineScheduler.advanceUntilIdle()
+      viewModel.state.value shouldBe Loaded
+   }
+})
+```
+
+- Guard on `testCase.parent == null`: nested tests run inside their root test's `runTest` and share its scheduler
+  (6.1.3+), and resetting `Main` after a nested test leaves the rest of its container without `Main`. Does not work
+  with `IsolationMode.InstancePerTest`.
+- To share one scheduler across the spec (for example a view model created in `beforeSpec`), call
+  `Dispatchers.setMain(StandardTestDispatcher())` in `beforeSpec` and `Dispatchers.resetMain()` in `afterSpec`:
+  `runTest` reuses a `TestDispatcher` it finds on `Main`.
+- `Dispatchers.Main` is global: don't run specs that replace it concurrently with other specs that use it.
+
 ## Fail Fast
 
 ```kotlin
@@ -394,7 +438,7 @@ kotest {
    kotestVersion          // read-only (6.2.6): the plugin's Kotest version, to keep artifacts aligned
    customGradleTask = false       // true = run JVM tests via `jvmKotest`/`kotest` task instead of Test task
    alwaysRerunTests = true        // @ExperimentalKotest: disable Gradle up-to-date caching for tests
-   enablePowerAssert = true       // @ExperimentalKotest (6.2): wire Power Assert for shouldBe
+   enablePowerAssert = true       // @ExperimentalKotest (6.2): wire Power Assert for shouldBe (6.3+: also shouldNotBe, shouldBeTrue, shouldBeFalse)
    truncateTestNamesInGradle = true  // Gradle 9.3+ long test path fix
    showIgnoreReasons = true
 }
